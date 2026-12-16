@@ -12,14 +12,14 @@ use windows::Win32::Graphics::Gdi::{
     HFONT, HGDIOBJ, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
     TRANSPARENT,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_C;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_Z};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassExW, SetCursor,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_CROSS,
     IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_SHOWWINDOW,
-    SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_TIMER,
-    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_SHOW, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::Frame;
@@ -243,18 +243,37 @@ unsafe extern "system" fn overlay_proc(
             LRESULT(1)
         }
         WM_MOUSEMOVE => {
-            super::with_session_mut(|session| session.on_mouse_move());
+            let gesture_active =
+                super::with_session(|session| session.edit_gesture.is_some()).unwrap_or(false);
+            // During a captured edit gesture only moves with the left button
+            // still held belong to the stroke/rectangle. This also ignores a
+            // buttonless move that Windows can synthesize while capture is
+            // being established.
+            if gesture_active && wparam.0 & 1 == 0 {
+                return LRESULT(0);
+            }
+            if let Some(point) = mouse_global_point(hwnd, lparam) {
+                super::with_session_mut(|session| session.on_mouse_move_at(point));
+            }
             apply_session_cursor();
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            super::with_session_mut(|session| session.on_lbutton_down(hwnd));
+            if let Some(point) = mouse_global_point(hwnd, lparam) {
+                super::with_session_mut(|session| session.on_lbutton_down(hwnd, point));
+            }
             apply_session_cursor();
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            super::with_session_mut(|session| session.on_lbutton_up());
+            if let Some(point) = mouse_global_point(hwnd, lparam) {
+                super::with_session_mut(|session| session.on_lbutton_up(point));
+            }
             apply_session_cursor();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            super::with_session_mut(|session| session.on_capture_lost());
             LRESULT(0)
         }
         WM_RBUTTONUP => {
@@ -267,7 +286,7 @@ unsafe extern "system" fn overlay_proc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let repeat = (lparam.0 & (1 << 30)) != 0;
-            if wparam.0 as u32 == VK_C.0 as u32 && repeat {
+            if (wparam.0 as u32 == VK_C.0 as u32 || wparam.0 as u32 == VK_Z.0 as u32) && repeat {
                 return LRESULT(0);
             }
             let modifiers = super::keyboard::current_modifiers();
@@ -283,6 +302,29 @@ unsafe extern "system" fn overlay_proc(
         WM_DESTROY => LRESULT(0),
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+fn mouse_global_point(hwnd: HWND, lparam: LPARAM) -> Option<Point> {
+    let client = client_point(lparam);
+    super::with_session(|session| {
+        let overlay = session
+            .overlays
+            .iter()
+            .find(|overlay| overlay.hwnd == hwnd)?;
+        let monitor = session.monitors.get(overlay.monitor_index)?;
+        Some(Point::new(
+            monitor.rect.left + client.x,
+            monitor.rect.top + client.y,
+        ))
+    })
+    .flatten()
+}
+
+fn client_point(lparam: LPARAM) -> Point {
+    let packed = lparam.0 as u32;
+    let x = (packed & 0xffff) as u16 as i16 as i32;
+    let y = ((packed >> 16) & 0xffff) as u16 as i16 as i32;
+    Point::new(x, y)
 }
 
 pub(super) fn paint_session(session: &OverlaySession, overlay_index: usize) {
@@ -357,26 +399,41 @@ pub(super) fn paint_session(session: &OverlaySession, overlay_index: usize) {
                     SRCCOPY,
                 );
             }
+            if let Some(canvas) = &session.edit_canvas {
+                blit_canvas_to_back(overlay, monitor, canvas);
+            }
             draw_border(overlay.back_dc, clipped, monitor, session.phase);
         }
+        draw_mosaic_preview(session, overlay.back_dc, monitor);
         draw_label(session, overlay.back_dc, selection, monitor);
     }
 
     if session.phase == Phase::Locked {
-        if let Some(toolbar_rect) = session.toolbar_rect {
-            if toolbar_rect.intersects(monitor.rect) {
+        if let Some(layout) = &session.toolbar_layout {
+            let intersects = layout.primary.intersects(monitor.rect)
+                || layout
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.rect.intersects(monitor.rect));
+            if intersects {
+                let state = toolbar::DrawState {
+                    active_tool: session.active_tool,
+                    brush: session.brush_settings,
+                    has_history: session.has_history(),
+                    hover: session.toolbar_hover,
+                };
                 toolbar::draw(
                     overlay.back_dc,
-                    toolbar_rect,
+                    layout,
                     Point::new(monitor.rect.left, monitor.rect.top),
                     session.toolbar_dpi,
-                    session.toolbar_hover,
+                    &state,
                 );
             }
         }
     }
 
-    if session.pointer_on_monitor {
+    if session.pointer_on_monitor && session.active_tool.is_none() {
         if let Some(pointer) = session.pointer {
             if monitor.rect.contains(pointer) {
                 let notice = session.copy_notice.as_ref().map(|(text, _)| text.as_str());
@@ -409,6 +466,80 @@ pub(super) fn paint_session(session: &OverlaySession, overlay_index: usize) {
             SRCCOPY,
         );
         let _ = EndPaint(overlay.hwnd, &paint);
+    }
+}
+
+fn blit_canvas_to_back(
+    overlay: &OverlayWindow,
+    monitor: &MonitorInfo,
+    canvas: &super::annotate::SelectionCanvas,
+) {
+    let source_rect = canvas.selection();
+    let clipped = source_rect.intersection(monitor.rect);
+    if clipped.is_empty() || overlay.back_bits.is_null() {
+        return;
+    }
+    let canvas_width = canvas.width();
+    let dst_x = (clipped.left - monitor.rect.left) as usize;
+    let dst_y = (clipped.top - monitor.rect.top) as usize;
+    let src_x = (clipped.left - source_rect.left) as usize;
+    let src_y = (clipped.top - source_rect.top) as usize;
+    let copy_w = clipped.width() as usize;
+    let copy_h = clipped.height() as usize;
+    let pixels = canvas.display_pixels();
+    let missing =
+        pixels.len() < ((src_y + copy_h).saturating_sub(1) * canvas_width + src_x + copy_w) * 4;
+    if copy_w == 0 || copy_h == 0 || missing {
+        return;
+    }
+    let row_bytes = copy_w * 4;
+    let monitor_width = monitor.rect.width().max(1) as usize;
+    for row in 0..copy_h {
+        let src = ((src_y + row) * canvas_width + src_x) * 4;
+        let dst = ((dst_y + row) * monitor_width + dst_x) * 4;
+        unsafe {
+            let target = (overlay.back_bits as *mut u8).add(dst);
+            std::ptr::copy_nonoverlapping(pixels.as_ptr().add(src), target, row_bytes);
+        }
+    }
+}
+
+fn draw_mosaic_preview(session: &OverlaySession, dc: HDC, monitor: &MonitorInfo) {
+    let Some(super::EditGesture::Mosaic { start, current }) = session.edit_gesture else {
+        return;
+    };
+    let Some(selection) = session.selection else {
+        return;
+    };
+    let rect = Rect::from_points(start, current)
+        .intersection(selection)
+        .intersection(monitor.rect);
+    if rect.is_empty() {
+        return;
+    }
+    let local = Rect::new(
+        rect.left - monitor.rect.left,
+        rect.top - monitor.rect.top,
+        rect.right - monitor.rect.left,
+        rect.bottom - monitor.rect.top,
+    );
+    let pen = unsafe { CreatePen(PS_SOLID, 2, color(255, 214, 10)) };
+    if pen.0.is_null() {
+        return;
+    }
+    let old_pen = unsafe { SelectObject(dc, HGDIOBJ(pen.0)) };
+    let old_brush = unsafe { SelectObject(dc, GetStockObject(NULL_BRUSH)) };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::Rectangle(
+            dc,
+            local.left,
+            local.top,
+            local.right,
+            local.bottom,
+        );
+        let _ = SelectObject(dc, old_brush);
+        let _ = SelectObject(dc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 }
 
@@ -616,5 +747,20 @@ pub(crate) fn cleanup_surface(dc: HDC, bitmap: HBITMAP, old: HGDIOBJ) {
         }
         let _ = DeleteObject(HGDIOBJ(bitmap.0));
         let _ = DeleteDC(dc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mouse_message_coordinates_preserve_negative_capture_coordinates() {
+        let packed = ((20u32) << 16) | ((-10i32 as u32) & 0xffff);
+        assert_eq!(client_point(LPARAM(packed as isize)), Point::new(-10, 20));
+        assert_eq!(
+            client_point(LPARAM((0x0190_02bcu32) as isize)),
+            Point::new(700, 400)
+        );
     }
 }

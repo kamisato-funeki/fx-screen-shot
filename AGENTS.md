@@ -14,7 +14,7 @@ ScreenShot FX 是一个 Windows 11 x64 常驻托盘截图工具：
 - 默认 GDI 抓取；真 HDR 与“兼容模式”使用 Windows Graphics Capture（WGC）。
 - TOML 配置、HKCU 开机自启、单实例、托盘菜单、日志文件。
 - 托盘菜单“快捷键设置…”可录制并即时替换两种截图方式的全局热键。
-- 明确不做：标注/涂鸦、OCR、录屏、滚动截图、完整设置 GUI（仅有快捷键设置小窗口）、上传、自动更新、ARM64。
+- 标注只做选区内的自由画笔和固定 16×16 像素平均色块马赛克；明确不做橡皮擦、文字/形状标注、重做、自定义画笔颜色、马赛克强度滑块、保存后重新编辑。仍不做 OCR、录屏、滚动截图、完整设置 GUI（仅有快捷键设置小窗口）、上传、自动更新、ARM64。
 
 ## 2. 技术栈与前提
 
@@ -127,13 +127,14 @@ New-Item -ItemType Directory -Force "$run\Roaming\ScreenShotFX", "$run\LocalAppD
 | `src/capture/wgc.rs` | D3D11 设备、`GraphicsCaptureItem`、帧池、staging texture、Map/Unmap、FP16/BGRA8 |
 | `src/capture/hdr.rs` | `ColorMode`（SDR/WCG/HDR）、活动颜色模式查询、半精度转换、HDR 色调映射 |
 | `src/capture/clipboard.rs` | `CF_DIB`（24bpp、自底向上、4 字节对齐）与 `CF_UNICODETEXT` |
-| `src/overlay/mod.rs` | `OverlaySession`、线程局部 `SESSION`、开始/结束、鼠标/键盘/工具条逻辑、保存/复制、取色 |
-| `src/overlay/window.rs` | 每屏遮罩窗口、`FrameSurface`、`DimSurface`、绘制顺序、边框/尺寸标签、DIB 创建/清理 |
+| `src/overlay/mod.rs` | `OverlaySession`、线程局部 `SESSION`、开始/结束、鼠标/键盘/工具条逻辑、编辑手势与锁定、共享撤销、保存/复制、取色 |
+| `src/overlay/window.rs` | 每屏遮罩窗口、`FrameSurface`、`DimSurface`、鼠标消息坐标与捕获、标注合成/预览、绘制顺序、DIB 创建/清理 |
 | `src/overlay/edit.rs` | 选区命中测试、移动、8 向缩放、最小尺寸/边界钳制 |
 | `src/overlay/snap.rs` | 窗口/显示器边缘吸附 |
-| `src/overlay/toolbar.rs` | 工具条尺寸/布局/按钮命中，`scale()` 统一 96-DPI 基准缩放 |
+| `src/overlay/toolbar.rs` | 六按钮主条与按需附条的布局/命中/绘制、色板/滑块/撤销控件，`scale()` 统一 96-DPI 基准缩放 |
+| `src/overlay/annotate.rs` | 选区局部 BGRA 画布、画笔与固定 16px 平均块马赛克、预览、共享撤销历史；纯像素算法与单测 |
 | `src/overlay/color.rs` | 取色面板、9×9 放大镜、RGB/HEX 格式 |
-| `src/overlay/keyboard.rs` | 仅遮罩期间安装的 `WH_KEYBOARD_LL` 钩子，向主窗口投递 `WM_APP_OVERLAY_KEY` |
+| `src/overlay/keyboard.rs` | 仅遮罩期间安装的 `WH_KEYBOARD_LL` 钩子，向主窗口投递 `WM_APP_OVERLAY_KEY`（含 `Ctrl+Z`；无重做） |
 | `src/pin/mod.rs` | 钉图生命周期、线程局部管理器、窗口类注册、临时鼠标滚轮钩子、显示变化约束 |
 | `src/pin/window.rs` | 钉图窗口过程、BGRA 绘制、X/边框、滚轮/拖拽输入、DPI 变化 |
 | `src/pin/geometry.rs` | 钉图命中测试、等比缩放、边界/空隙钳制、透明度步进的纯函数与单测 |
@@ -166,12 +167,12 @@ New-Item -ItemType Directory -Force "$run\Roaming\ScreenShotFX", "$run\LocalAppD
 5. 每屏绘制（`paint_session`）：
    - 从帧 BitBlt 该屏区域到后台 DIB；
    - 用 `AlphaBlend` 把 1×1 黑块以 `SourceConstantAlpha=108` 铺满（压暗）；
-   - 选区区域重新 BitBlt（不压暗）、画边框和尺寸/标题标签；
-   - 锁定后画工具条；鼠标所在屏画取色面板/放大镜；
+   - 选区区域重新 BitBlt（不压暗）；若有 `edit_canvas`，用已提交画面或当前画笔预览覆盖到各屏的交集，再画马赛克轮廓、边框和尺寸/标题标签；
+   - 锁定后画六按钮主条；激活画笔/马赛克时画附条（可换行）；未激活标注工具时，鼠标所在屏才画取色面板/放大镜；
    - `force_opaque` 把 alpha 全置 255；`BitBlt` 到窗口 DC；`EndPaint`。
-6. 输入：悬停吸附窗口 → 拖拽/吸附 → 锁定；拖动内部移动、边角缩放；工具条保存/复制/钉图/取消；`C` 复制色值、`Shift` 切 RGB/HEX、方向键 1px 微调、`Ctrl+C` 复制选区、`Enter`/`Space` 保存、`Esc`/右键取消。
-7. 保存：`frame.crop_rgb(selection)` → `naming::save_png`；可选 `clipboard::copy_rgb`；关闭遮罩并 `DwmFlush` + 30 ms 等待合成器清理。
-8. 钉图：工具条“钉图”用 `frame.crop_bgra(selection)` 生成 `PinRequest`，存入 `pending_pin`；`overlay::finish` 先销毁遮罩/键盘钩子，再调用 `pin::create`。钉图是独立 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED` 窗口，保留原始 BGRA 快照，缩放只改窗口矩形；最后一张关闭时卸载临时 `WH_MOUSE_LL` 滚轮钩子。
+6. 输入：悬停吸附窗口 → 拖拽/吸附 → 锁定；无活动工具且无标注时可移动/缩放/点外面清空；工具条切换画笔或马赛克，活动工具或存在标注会锁定几何；工具激活时在选区内绘制/拖马赛克，`Ctrl+Z` 返回上一步；`C` 复制色值、`Shift` 切 RGB/HEX、方向键 1px 微调、`Ctrl+C` 复制选区、`Enter`/`Space` 保存、`Esc`/右键取消。鼠标消息使用 lparam 的窗口客户坐标转换为全局物理像素；捕获手势只接受仍带左键状态的移动。
+7. 保存/复制：`final_selection_image()` 取已提交的选区 BGRA（无标注则 `frame.crop_bgra`）→ RGB → `naming::save_png` 和/或 `clipboard::copy_rgb`；关闭遮罩并 `DwmFlush` + 30 ms 等待合成器清理。
+8. 钉图：工具条“钉图”用同一份 `final_selection_image()` 生成 `PinRequest`；`overlay::finish` 先销毁遮罩/键盘钩子，再调用 `pin::create`。钉图保留带标注的原始分辨率 BGRA 快照，缩放只改窗口矩形；最后一张关闭时卸载临时 `WH_MOUSE_LL` 滚轮钩子。
 
 ### 4.4 钉图交互与约束
 
@@ -226,6 +227,16 @@ Windows 的“高级颜色”包含三种活动模式，**不能把它们都当�
 - 剪贴板：`GlobalAlloc` 失败路径要 `GlobalFree`；`SetClipboardData` 成功后所有权归系统，不要再释放。
 - 日志写入在 UI 线程，逐行 flush；不要在高频循环里刷日志（滚轮/拖动不要逐帧记录）。
 
+### 4.9 选区标注
+
+- 原始 `Frame` 只读；`SelectionCanvas` 是与锁定选区局部坐标绑定的 BGRA 缓冲。没有标注时输出原始裁切；第一次有效操作后才建立画布。画笔手势在 `preview` 中即时显示，松开才作为一个历史步骤提交；马赛克拖动只画轮廓，松开才处理并提交。
+- 画笔是连续自由笔迹，圆形端点/连接、抗锯齿、不透明。九色固定，默认红色；粗细为 1–40 个截图像素，默认 6，按直径计；单击是圆点。颜色、粗细只影响之后的笔迹，不进入历史，不写配置，只在当前遮罩内保留。
+- 马赛克是任意宽高矩形（非强制正方形），裁剪到选区，从拖动矩形左上角按固定 16×16 像素分块，以每块实际覆盖像素的 BGR 通道平均值填充。它读取当前已提交画布，重叠会把已有标注一起纳入；边缘不足一块只统计实际覆盖部分。没有强度配置。
+- 两种编辑共用一条时间线。每条历史保存受影响区域的修改前像素，撤销按 LIFO 精确恢复；撤销所有就是丢弃画布；无重做。一次完成的笔迹/马赛克算一步，设置和工具切换不算，未造成像素变化的空操作不占历史。切换工具、退出工具、点击选区外都不能丢已提交内容。
+- 是否允许调整选区由“有活动工具 或 有已提交历史”决定。`全部撤销`同时清空画布、退出工具并解几何锁；`Ctrl+Z` 只撤一步，工具若仍激活则仍锁几何，再点该工具才退出。活动工具时隐藏取色面板并禁用 `C`，但保存/复制/取消等原有快捷键保留；手势进行中忽略撤销及保存/复制/钉图。
+- 工具条主行固定六按钮“取消、画笔、马赛克、保存、复制、钉图”。活动工具显示附条：画笔有九色、宽度滑块和两个撤销按钮；马赛克只有固定块说明和撤销按钮。主行位置不随附条出现而跳动；附条紧贴主行并与主行同右缘，空间不足时换到另一侧或内部钳制，窄屏时附条内部换行。控件尺寸/命中用 `toolbar::scale`，画笔宽度与马赛克块绝不按 DPI 缩放。
+- 蒙版显示、保存、复制、钉图必须从同一份已提交选区 BGRA 取像素；预览、工具条、边框不入图，颜色取色仍读原冻结帧。取消/捕获丢失丢弃未提交草稿，不生成输出。
+
 ## 5. 关键不变量与常见坑
 
 1. **WCG ≠ HDR**：任何“高级颜色/高级色彩”判断都必须先看 `activeColorMode`。只在 WGC 的 FP16 分支做 tone map。
@@ -247,6 +258,10 @@ Windows 的“高级颜色”包含三种活动模式，**不能把它们都当�
 17. **钉图生命周期独立**：关闭遮罩、开始新截图、打开快捷键设置都不关闭钉图；`overlay::finish` 只负责把 `pending_pin` 交给 `pin::create`。应用退出/系统注销统一 `pin::close_all()`。
 18. **钉图鼠标钩子有严格边界**：只吞落在钉图上的垂直滚轮；不安装全局键盘钩子；Esc 必须依赖钉图焦点。钩子失败要记录并保留“点击后滚轮”的降级路径。
 19. **钉图 DIB 不要泄漏**：`PinSurface` 必须在窗口销毁后 Drop；`DestroyWindow` 前不要留下指向源 DIB 的状态，`WM_NCDESTROY` 负责兜底清理。
+20. **标注不能用原始帧另起一条输出路径**：遮罩、保存、复制、钉图均须走 `final_selection_image()`（遮罩显示另含未提交画笔预览）。只改 `frame` 或只改显示会让钉图/复制丢标注；原始帧必须保持只读供取色和回退。
+21. **有编辑就锁选区**：`active_tool.is_some() || has_history()` 时禁止移动/缩放和点外清空。不要因退出工具或点击外部丢弃画布；只有全部撤销才自动退出工具并解锁。不要给设置变化创建历史，也不要实现重做。
+22. **截图标注坐标是物理像素**：画笔宽度、马赛克块为截图像素，不能乘 DPI；DPI 只作用于按钮/滑块等控件。像素缓冲 BGRA top-down、stride=width*4，所有修改裁剪到选区并在跨屏显示时按各显示器交集拷贝。
+23. **一次拖动一步历史**：不能按鼠标移动提交历史，也不能让预览进入 `pixels()`/输出；正常松开用鼠标捕获外的终点一起提交，捕获丢失丢弃未提交预览。历史空时 `edit_canvas` 必须释放。
 
 ## 6. 测试策略
 
@@ -258,13 +273,14 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --all-targets --locked
 ```
 
-单测集中在纯逻辑：`geometry`、`overlay/edit`、`overlay/snap`、`overlay/color`、`overlay/toolbar`、`pin/geometry`、`config`、`naming`、`capture/hdr`、`capture/mod`、`monitor`、`overlay`。新增 Windows API 调用时，把可判定部分抽成纯函数（如模式映射、策略选择、缩放/命中/透明度步进）并补测；不要为了测试去依赖真实显示器或交互桌面。
+单测集中在纯逻辑：`geometry`、`overlay/annotate`、`overlay/edit`、`overlay/snap`、`overlay/color`、`overlay/toolbar`、`pin/geometry`、`config`、`naming`、`capture/hdr`、`capture/mod`、`monitor`、`overlay`。新增 Windows API 调用时，把可判定部分抽成纯函数（如模式映射、策略选择、像素算法、缩放/命中/透明度步进）并补测；不要为了测试去依赖真实显示器或交互桌面。
 
 ### 6.2 手工矩阵（涉及 UI/抓取时必须覆盖）
 
 - 单屏 / 双屏 / 负坐标 / 主副屏互换；100%、150%、200% 缩放；旋转屏。
 - auto / gdi / wgc 三种后端；HDR 开/关；WCG/ACM 开/关。
 - 选区：悬停吸附窗口、拖拽、锁定后移动/缩放、工具条、取色、`C`、`Shift`、方向键、`Esc`/`Enter`/`Space`/`Ctrl+C`。
+- 标注：六按钮与附条的显示/隐藏、九色和粗细端点、画笔单击/连续/出选区裁剪、马赛克拖动预览与平均块、重叠顺序、工具切换/退出、点外不清空、Ctrl+Z、按钮撤销、全部撤销解锁；核对保存、复制、钉图三者像素一致且不含 UI。
 - 钉图：工具条“钉图”后遮罩关闭且位置/尺寸一致；X 与 Esc（有焦点）只关闭当前钉图；多张钉图互不影响；悬停滚轮缩放（中心锚点、10%/400%）、`Ctrl+滚轮` 透明度（10%–100%）、8 个边框/角等比缩放、内部拖动、跨屏 DPI 变化、显示分辨率/拔插后的重新约束、退出清理；日志出现 `pin created` / `pin closed` / `pin wheel hook ...`。
 - 快速截图：两块屏各一次；剪贴板；保存目录不可写时的错误提示。
 - 托盘：快捷键设置（录制/保存/取消/恢复默认/冲突拒绝）、重新加载配置、兼容模式切换、开机自启、退出；单实例重复启动。
@@ -308,8 +324,8 @@ cargo test --all-targets --locked
 ### 7.4 新增/修改遮罩 UI
 
 1. 尺寸/布局放在 `overlay/toolbar.rs` 或对应模块，用 `toolbar::scale` 按 DPI 缩放。
-2. 绘制加在 `overlay/window.rs::paint_session` 的正确顺序（帧 → 压暗 → 选区 → 边框/标签 → 工具条 → 取色 → 强制 alpha）。
-3. 命中测试加在 `overlay/mod.rs` 的鼠标路径，保持锁定/非锁定状态机一致。
+2. 绘制加在 `overlay/window.rs::paint_session` 的正确顺序（帧 → 压暗 → 选区原图/标注预览 → 边框/标签 → 主条/附条 → 非编辑时取色 → 强制 alpha）。
+3. 命中测试加在 `overlay/mod.rs` 的鼠标路径，保持锁定/非锁定状态机一致；标注后几何锁、共享历史和三种输出共用最终图像的不变量见 4.9、5.20–23。
 4. 纯逻辑（布局/命中/格式化）补单测；颜色/DPI 现场验证。
 5. 钉图 UI 不要加进 `overlay/window.rs`：窗口/绘制/输入在 `pin/window.rs`，纯几何在 `pin/geometry.rs`，生命周期/钩子在 `pin/mod.rs`；共享 DIB 创建/释放和光标映射时使用已提升为 `pub(crate)` 的 `overlay::window` 辅助函数。
 
@@ -337,11 +353,11 @@ cargo test --all-targets --locked
    - `Cargo.lock` 由 `cargo` 自动更新（提交它）。
 2. 跑 3.1 全部门禁；涉及截图/UI 的改动先过 6.2/6.3。
 3. 提交并推送 `main`。
-4. 打**附注标签**（与既有 `v0.1.0`~`v0.1.4` 风格一致）：
+4. 打**附注标签**（与既有 `v0.1.0`~`v0.1.5` 风格一致）：
 
    ```powershell
-   git tag -a v0.1.5 -m "ScreenShot FX 0.1.5"
-   git push origin v0.1.5
+   git tag -a v1.6.0 -m "ScreenShot FX 1.6.0"
+   git push origin v1.6.0
    ```
 
 5. 标签推送触发 `.github/workflows/release.yml`：校验标签/版本 → 测试 → Release 构建 → `package.ps1` → 上传产物 → 创建 GitHub Release。
@@ -350,11 +366,11 @@ cargo test --all-targets --locked
    ```powershell
    gh run list --workflow release.yml --limit 3
    gh run watch <run-id> --exit-status
-   gh release view v0.1.5
-   gh release download v0.1.5 --dir target\release-verify
+   gh release view v1.6.0
+   gh release download v1.6.0 --dir target\release-verify
    ```
 
-   下载后核对 `SHA256SUMS.txt`、`fxshot.exe` 的 `0.1.5.0` 版本、zip 内容。
+   下载后核对 `SHA256SUMS.txt`、`fxshot.exe` 的 `1.6.0.0` 版本、zip 内容。
 7. 不要移动/复用已发布标签；不要在有未提交改动时打标签。
 8. 本地构建与 CI 构建可能因 Rust 版本/链接环境不同而字节不同，**源码与标签**才是契约；不要用本地 hash 去要求 Release 资产一致。
 

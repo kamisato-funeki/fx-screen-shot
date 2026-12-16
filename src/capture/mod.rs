@@ -133,17 +133,6 @@ impl Frame {
             bgra: out,
         })
     }
-
-    pub fn crop_rgb(&self, rect: Rect) -> Option<(Vec<u8>, u32, u32)> {
-        let image = self.crop_bgra(rect)?;
-        let mut rgb = Vec::with_capacity(image.width as usize * image.height as usize * 3);
-        for pixel in image.bgra.chunks_exact(4) {
-            rgb.push(pixel[2]);
-            rgb.push(pixel[1]);
-            rgb.push(pixel[0]);
-        }
-        Some((rgb, image.width, image.height))
-    }
 }
 
 pub fn preferred_backend(config_backend: Backend, color_mode: ColorMode) -> Backend {
